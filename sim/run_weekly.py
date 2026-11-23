@@ -51,6 +51,7 @@ def run(provider=None, today=None):
     tickers = sorted(set(universe["ticker"]) | held | set(BENCH_TICKERS) | {C.FX_TICKER})
     since = (pd.Timestamp(state["last_date"]) - timedelta(days=5)) if state else today - timedelta(days=21)
     closes, divs = provider.get_prices(tickers, since.date(), (today + timedelta(days=1)).date())
+    splits = provider.get_splits() if hasattr(provider, "get_splits") else pd.DataFrame()
 
     # The "as of" date is the latest day with an FX rate and both benchmark prices.
     needed = [c for c in [C.FX_TICKER] + BENCH_TICKERS if c in closes]
@@ -119,6 +120,17 @@ def run(provider=None, today=None):
     if state is None:
         state = {"start_date": as_of_s, "portfolios": []}
     else:
+        apply_split_corrections(state, log)
+        # Stock splits since last week: same value, more shares (e.g. 8-for-1 -> shares x 8).
+        if len(splits):
+            sw = splits.loc[(splits.index > pd.Timestamp(state["last_date"])) & (splits.index <= as_of)]
+            for t in sw.columns:
+                ratios = [float(v) for v in sw[t] if pd.notna(v) and v > 0]
+                if ratios:
+                    ratio = math.prod(ratios)
+                    print(f"[trader] stock split {t} {ratio:g}:1 — adjusting share counts")
+                    for p in state["portfolios"]:
+                        trader.apply_split(p, t, ratio, as_of_s, log)
         div_window = divs.loc[(divs.index > pd.Timestamp(state["last_date"])) & (divs.index <= as_of)]
         per_share = div_window.sum().to_dict() if len(div_window) else {}
         for p in state["portfolios"]:
@@ -176,6 +188,53 @@ def run(provider=None, today=None):
     write_dashboard_data(state, prices, fx, ranking, names, week, insider)
     print(f"[run] Week {week} ({as_of_s}) done — {len(log)} transactions logged.")
     return state
+
+
+def apply_split_corrections(state, log):
+    """One-time repair for splits that happened before split handling existed
+    (config.SPLIT_CORRECTIONS). Runs before anything else in the week, while
+    state still holds the previous week's prices and exchange rate.
+      - still held: the pre-split share count is multiplied by the ratio;
+      - already sold: it was sold at the post-split price but with the
+        pre-split share count, so the missing proceeds are credited to cash.
+    The history row(s) from the split date on are corrected by the same amount."""
+    done = set(state.setdefault("corrections_applied", []))
+    todo = [c for c in getattr(C, "SPLIT_CORRECTIONS", []) if f"{c['ticker']}@{c['date']}" not in done]
+    if not todo:
+        return
+    trades = pd.read_csv(TRADES_FILE) if TRADES_FILE.exists() else pd.DataFrame(
+        columns=["date", "portfolio", "action", "ticker", "shares", "price", "currency"])
+    hist = pd.read_csv(HISTORY_FILE) if HISTORY_FILE.exists() else None
+    fx = state.get("fx", 1.0)
+    for c in todo:
+        t, r, d = c["ticker"], float(c["ratio"]), c["date"]
+        for p in state["portfolios"]:
+            rows = trades[(trades["portfolio"] == p["id"]) & (trades["ticker"] == t) & (trades["date"] >= d)]
+            delta_cad = 0.0
+            pos = p["positions"].get(t)
+            if pos:
+                pre = pos["shares"] - rows.loc[rows["action"] == "BUY", "shares"].sum()
+                if pre > 1e-9:
+                    pos["shares"] += pre * (r - 1)
+                    k = fx if pos["ccy"] == "USD" else 1.0
+                    delta_cad += pre * (r - 1) * state.get("last_price", {}).get(t, 0.0) * k
+            for _, s in rows[rows["action"] == "SELL"].iterrows():
+                k = fx if s["currency"] == "USD" else 1.0
+                gross = s["shares"] * (r - 1) * s["price"]
+                cost = gross * C.SPREAD_COST
+                p["cash"][s["currency"]] += gross - cost
+                p["fees"]["spread"] = p["fees"].get("spread", 0.0) + cost * k
+                delta_cad += (gross - cost) * k
+            if delta_cad:
+                trader._log(log, d, p, f"SPLIT FIX {r:g}:1", t, 0.0, 0.0, pos["ccy"] if pos else "USD", delta_cad)
+                if hist is not None:
+                    m = (hist["portfolio"] == p["id"]) & (hist["date"] >= d)
+                    hist.loc[m, "value_cad"] = (hist.loc[m, "value_cad"] + delta_cad).round(2)
+                print(f"[trader] {p['id']}: corrected {t} split of {d}, +${delta_cad:,.0f} CAD")
+        done.add(f"{t}@{d}")
+    state["corrections_applied"] = sorted(done)
+    if hist is not None:
+        hist.to_csv(HISTORY_FILE, index=False)
 
 
 def _append_csv(path, rows):

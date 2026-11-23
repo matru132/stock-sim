@@ -125,15 +125,24 @@ class YahooProvider:
 
     def get_prices(self, tickers, start, end):
         """Daily closes and dividends. Returns (closes, dividends) DataFrames,
-        indexed by date, one column per ticker."""
+        indexed by date, one column per ticker. Stock splits from the same
+        download are kept for get_splits()."""
         import yfinance as yf
         raw = yf.download(sorted(set(tickers)), start=start, end=end, auto_adjust=False,
                           actions=True, progress=False, threads=True, group_by="column")
         closes = raw["Close"] if "Close" in raw else pd.DataFrame()
         divs = raw["Dividends"] if "Dividends" in raw else pd.DataFrame(index=closes.index)
+        splits = raw["Stock Splits"] if "Stock Splits" in raw else pd.DataFrame(index=closes.index)
         if isinstance(closes, pd.Series):                          # single ticker case
             closes = closes.to_frame(tickers[0])
             divs = divs.to_frame(tickers[0])
-        closes.index = pd.to_datetime(closes.index).tz_localize(None).normalize()
-        divs.index = pd.to_datetime(divs.index).tz_localize(None).normalize()
+            splits = splits.to_frame(tickers[0]) if isinstance(splits, pd.Series) else splits
+        for df in (closes, divs, splits):
+            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+        self._splits = splits.fillna(0.0)
         return closes, divs.fillna(0.0)
+
+    def get_splits(self):
+        """Stock splits seen by the last get_prices() call: ratio on the split day
+        (8.0 for 8-for-1), 0 on other days."""
+        return getattr(self, "_splits", pd.DataFrame())

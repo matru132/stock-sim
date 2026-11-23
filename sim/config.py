@@ -74,4 +74,11 @@ BENCHMARKS = [
 MIN_ELIGIBLE_TOTAL = 200
 MIN_ELIGIBLE_CA = 40
 
+# One-time repairs for stock splits that happened before split handling existed.
+# Applied once, at the start of the next run, then remembered in state.json.
+SPLIT_CORRECTIONS = [
+    # Sandisk 8-for-1, effective 2026-11-20: that run counted it as an 89% loss.
+    {"ticker": "SNDK", "date": "2026-11-20", "ratio": 8},
+]
+
 FX_TICKER = "CAD=X"              # Yahoo: Canadian dollars per 1 US dollar

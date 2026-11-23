@@ -315,6 +315,70 @@ def test_insider_data_outage_holds_positions():
     assert data["insider"] is None
 
 
+def _run_in(dirname, prov, fridays):
+    old = os.getcwd()
+    os.makedirs(dirname, exist_ok=True)
+    os.chdir(dirname)
+    try:
+        for d in fridays:
+            run_weekly.run(provider=prov, today=d + pd.Timedelta(days=1))
+        return (json.loads(Path("data/state.json").read_text()), pd.read_csv("data/history.csv"),
+                pd.read_csv("data/trades.csv"))
+    finally:
+        os.chdir(old)
+
+
+def _held_us_ticker():
+    with tempfile.TemporaryDirectory() as d:
+        st, _, _ = _run_in(d, FakeProvider(), FRIDAYS[:1])
+    by = {p["id"]: p for p in st["portfolios"]}
+    return next(t for t in by["MIX-4W"]["positions"] if not t.endswith(".TO") and t in by["MIX-1W"]["positions"])
+
+
+def test_stock_split_keeps_value():
+    """A 4-for-1 split must not change what the portfolio is worth."""
+    t = _held_us_ticker()
+    split_day = FRIDAYS[1] + pd.Timedelta(days=3)               # the Monday after week 1
+    with tempfile.TemporaryDirectory() as root:
+        _, base, _ = _run_in(root + "/a", FakeProvider(), FRIDAYS[:3])
+        prov = FakeProvider(); prov.make_split(t, split_day, 4)
+        st, hist, trades = _run_in(root + "/b", prov, FRIDAYS[:3])
+    v = lambda h, pid, w: float(h[(h["portfolio"] == pid) & (h["week"] == w)]["value_cad"].iloc[0])
+    for pid in ("MIX-4W", "BENCH"):                            # no rebalance in weeks 1-3
+        assert approx(v(hist, pid, 2), v(base, pid, 2)), pid
+    assert (trades["action"] == "SPLIT 4:1").any()
+
+
+def test_split_correction_repairs_old_bug():
+    """Replays the Sandisk case: the split happens, the old code ignores it for a
+    week, then the one-time correction repairs holdings, cash and history."""
+    t = _held_us_ticker()
+    split_day = FRIDAYS[1] + pd.Timedelta(days=3)
+    saved = list(C.SPLIT_CORRECTIONS)
+    try:
+        C.SPLIT_CORRECTIONS = []
+        with tempfile.TemporaryDirectory() as root:
+            good = FakeProvider(); good.make_split(t, split_day, 4)
+            _, base, _ = _run_in(root + "/good", good, FRIDAYS[:4])
+            bad = FakeProvider(); bad.make_split(t, split_day, 4); bad.report_splits = False
+            _run_in(root + "/bad", bad, FRIDAYS[:3])               # week 2 mishandles the split
+            hist_before = pd.read_csv(root + "/bad/data/history.csv")
+            C.SPLIT_CORRECTIONS = [{"ticker": t, "date": FRIDAYS[2].strftime("%Y-%m-%d"), "ratio": 4}]
+            st, hist, trades = _run_in(root + "/bad", bad, FRIDAYS[3:4])
+            st2, _, _ = _run_in(root + "/bad", bad, FRIDAYS[3:4])     # re-run: nothing applied twice
+    finally:
+        C.SPLIT_CORRECTIONS = saved
+    v = lambda h, pid, w: float(h[(h["portfolio"] == pid) & (h["week"] == w)]["value_cad"].iloc[0])
+    assert v(hist_before, "MIX-4W", 2) < v(base, "MIX-4W", 2) - 500     # the bug really happened
+    assert approx(v(hist, "MIX-4W", 2), v(base, "MIX-4W", 2), rel=1e-6)  # history repaired
+    assert approx(v(hist, "MIX-4W", 3), v(base, "MIX-4W", 3), rel=1e-6)  # holdings repaired
+    assert st["corrections_applied"] == [f"{t}@{FRIDAYS[2].strftime('%Y-%m-%d')}"]
+    sold = trades[(trades["portfolio"] == "MIX-1W") & (trades["ticker"] == t) & (trades["action"] == "SELL")
+                  & (trades["date"] == FRIDAYS[2].strftime("%Y-%m-%d"))]
+    if len(sold):                                              # it was sold during the bad week
+        assert ((trades["portfolio"] == "MIX-1W") & (trades["action"] == "SPLIT FIX 4:1")).any()
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

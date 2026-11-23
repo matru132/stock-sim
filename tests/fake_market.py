@@ -27,7 +27,19 @@ class FakeProvider:
         self.divs = pd.DataFrame(0.0, index=self.dates, columns=self.closes.columns)
         for t in rng.choice(tickers, 40, replace=False):
             self.divs.loc[self.dates[rng.integers(5, days)], t] = rng.uniform(0.2, 1.0)
+        self._target_base = self.closes.ffill().iloc[-1].copy()   # analyst targets ignore later splits
+        self.splits = pd.DataFrame(0.0, index=self.dates, columns=self.closes.columns)
+        self.report_splits = True       # False imitates the old code that ignored splits
         self.week_calls = 0
+
+    def make_split(self, ticker, date, ratio):
+        """From `date` on, the price is divided by `ratio` (same value, more shares)."""
+        d = pd.Timestamp(date)
+        self.closes.loc[self.closes.index >= d, ticker] /= ratio
+        self.splits.loc[d, ticker] = ratio
+
+    def get_splits(self):
+        return self.splits if self.report_splits else self.splits * 0
 
     def get_universe(self):
         return pd.DataFrame({"ticker": self.us + self.ca,
@@ -37,7 +49,7 @@ class FakeProvider:
         # Analyst opinions drift a little every week so the top 30 changes.
         self.week_calls += 1
         r = np.random.default_rng(100 + self.week_calls)
-        last = self.closes.ffill().iloc[-1]
+        last = self._target_base
         rows = []
         for t in tickers:
             rows.append({

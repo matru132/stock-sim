@@ -102,6 +102,17 @@ def sell(p, t, shares, price, fx, date, log):
         del p["positions"][t]
 
 
+def apply_split(p, t, ratio, date, log):
+    """A stock split changes the share count, not the value: 1 share becomes
+    `ratio` shares at 1/ratio the price. Cost basis is unchanged."""
+    pos = p["positions"].get(t)
+    if not pos or ratio <= 0 or ratio == 1:
+        return
+    before = pos["shares"]
+    pos["shares"] = before * ratio
+    _log(log, date, p, f"SPLIT {ratio:g}:1", t, pos["shares"] - before, 0.0, pos["ccy"], 0.0)
+
+
 def credit_dividends(p, divs_per_share, date, log):
     """divs_per_share: {ticker: total dividend per share with ex-date this week}."""
     for t, pos in p["positions"].items():
