@@ -4,7 +4,11 @@ name: Weekly simulation run
 
 on:
   schedule:
-    - cron: "17 12 * * 6"     # Saturdays 12:17 UTC (8:17 am Eastern time)
+    - cron: "17 12 * * 6"     # Saturdays 12:17 UTC (7:17 am Toronto in winter)
+    # Backups: GitHub sometimes skips a scheduled run (it did on 2026-12-05).
+    # A backup does nothing if the week was already processed.
+    - cron: "47 18 * * 6"     # Saturdays 18:47 UTC
+    - cron: "23 14 * * 0"     # Sundays 14:23 UTC
   workflow_dispatch:           # adds a "Run workflow" button for manual runs
 
 env:
